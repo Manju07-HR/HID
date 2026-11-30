@@ -26,7 +26,7 @@ BACKEND_URL = os.environ["BACKEND_URL"].rstrip("/")        # e.g. https://api.da
 GOOGLE_CLIENT_ID = os.environ["GOOGLE_CLIENT_ID"]
 GOOGLE_CLIENT_SECRET = os.environ["GOOGLE_CLIENT_SECRET"]
 WORKSPACE_DOMAIN = os.environ["WORKSPACE_DOMAIN"]          # datalogicsindia.com
-REDIRECT_URI = BACKEND_URL + "/auth/callback"              # register this in Google Cloud Console
+GOOGLE_REDIRECT_URL = os.environ["GOOGLE_REDIRECT_URL"]              # register this in Google Cloud Console
 SAMESITE = os.environ.get("SESSION_COOKIE_SAMESITE", "Lax")
 DEFAULT_NEXT = os.environ.get("DEFAULT_NEXT", "/dashboard")   # page opened after login when ?next= is missing
 ERROR_PATH = os.environ.get("ERROR_PATH", "/login-error")     # frontend page that shows ?code=...  # "None" if frontend/backend domains are unrelated
