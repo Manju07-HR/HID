@@ -69,7 +69,7 @@ def auth_login():
     state = secrets.token_urlsafe(24)
     session["oauth_state"] = state
     session["login_next"] = _safe_next(request.args.get("next"))
-    q = {"client_id": GOOGLE_CLIENT_ID, "redirect_uri": REDIRECT_URI, "response_type": "code",
+    q = {"client_id": GOOGLE_CLIENT_ID, "redirect_uri": GOOGLE_REDIRECT_URL, "response_type": "code",
          "scope": "openid email profile", "hd": WORKSPACE_DOMAIN,  # hd is only a hint; enforced below
          "state": state, "prompt": "select_account"}
     return redirect("https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(q))
@@ -89,7 +89,7 @@ def auth_callback():
     # 1. exchange the code for an id_token (server to server, uses the client secret)
     tr = requests.post("https://oauth2.googleapis.com/token", timeout=10, data={
         "code": code, "client_id": GOOGLE_CLIENT_ID, "client_secret": GOOGLE_CLIENT_SECRET,
-        "redirect_uri": REDIRECT_URI, "grant_type": "authorization_code"})
+        "redirect_uri": GOOGLE_REDIRECT_URL, "grant_type": "authorization_code"})
     id_token = tr.json().get("id_token") if tr.ok else None
     if not id_token:
         return _fail("failed")
