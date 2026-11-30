@@ -25,7 +25,7 @@ FRONTEND_URL = os.environ["FRONTEND_URL"].rstrip("/")      # e.g. https://pass.d
 GOOGLE_CLIENT_ID = os.environ["GOOGLE_CLIENT_ID"]
 GOOGLE_CLIENT_SECRET = os.environ["GOOGLE_CLIENT_SECRET"]
 WORKSPACE_DOMAIN = os.environ["WORKSPACE_DOMAIN"]          # datalogicsindia.com
-GOOGLE_REDIRECT_URL = os.environ["GOOGLE_REDIRECT_URL"]              # register this in Google Cloud Console
+GOOGLE_REDIRECT_URL = os.environ["GOOGLE_LOGIN_REDIRECT_URL"]              # register this in Google Cloud Console
 SAMESITE = os.environ.get("SESSION_COOKIE_SAMESITE", "Lax")
 DEFAULT_NEXT = os.environ.get("DEFAULT_NEXT", "/dashboard")   # page opened after login when ?next= is missing
 ERROR_PATH = os.environ.get("ERROR_PATH", "/login-error")     # frontend page that shows ?code=...  # "None" if frontend/backend domains are unrelated
@@ -81,6 +81,8 @@ def start_login():
     return redirect("https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(q))
 
 
+@app.route("/login/callback")
+@app.route("/auth/callback")
 def handle_google_return():
     if request.args.get("error"):
         return _fail("cancelled")
@@ -135,4 +137,4 @@ def me():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", debug="True")
+    app.run(host="0.0.0.0", port=5030)
