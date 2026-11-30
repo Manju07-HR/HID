@@ -64,7 +64,7 @@ def _fail(code):
     return redirect(f"{FRONTEND_URL}{ERROR_PATH}?" + urlencode({"code": code}))
 
 
-@app.route("/auth/login")
+@app.route("/")
 def auth_login():
     state = secrets.token_urlsafe(24)
     session["oauth_state"] = state
