@@ -1,123 +1,99 @@
-"""
-Google Workspace SSO - Flask backend only (JSON + redirects). No HID, no iSecure.
-
-  GET  /auth/login?next=/dashboard     -> redirect to Google
-  GET  /auth/callback                  -> verify token (aud + hd), set session, redirect to frontend
-  POST /auth/logout
-  GET  /api/me                         -> {"authenticated": true, "email": ..., "name": ...} or 401
-
-Protect any other route with @login_required (returns 401 JSON).
-"""
-import os
 import secrets
 from datetime import timedelta
 from functools import wraps
 from urllib.parse import urlencode
 
 import requests
-from dotenv import load_dotenv
 from flask import Flask, jsonify, redirect, request, session
 from flask_cors import CORS
 
-load_dotenv()
-
-FRONTEND_URL = os.environ["FRONTEND_URL"].rstrip("/")      # e.g. https://pass.datalogicsindia.com
-BACKEND_URL = os.environ["BACKEND_URL"].rstrip("/")        # e.g. https://api.datalogicsindia.com
-GOOGLE_CLIENT_ID = os.environ["GOOGLE_CLIENT_ID"]
-GOOGLE_CLIENT_SECRET = os.environ["GOOGLE_CLIENT_SECRET"]
-WORKSPACE_DOMAIN = os.environ["WORKSPACE_DOMAIN"]          # datalogicsindia.com
-GOOGLE_REDIRECT_URL = os.environ["GOOGLE_REDIRECT_URL"]              # register this in Google Cloud Console
-SAMESITE = os.environ.get("SESSION_COOKIE_SAMESITE", "Lax")
-DEFAULT_NEXT = os.environ.get("DEFAULT_NEXT", "/dashboard")   # page opened after login when ?next= is missing
-ERROR_PATH = os.environ.get("ERROR_PATH", "/login-error")     # frontend page that shows ?code=...  # "None" if frontend/backend domains are unrelated
+# ===================== EDIT THESE =====================
+SITE_URL = "https://admin.datalogicsindia.com"   # this backend (must equal the redirect URI registered in Google)
+FRONTEND_URL = "http://localhost:8080"            # where the frontend page runs (no trailing slash)
+GOOGLE_CLIENT_ID = "your-client-id.apps.googleusercontent.com"
+GOOGLE_CLIENT_SECRET = "your-client-secret"
+WORKSPACE_DOMAIN = "datalogicsindia.com"
+SECRET_KEY = "put-a-long-random-string-here"
+AFTER_LOGIN_PAGE = "/index.html"                  # frontend page opened after login
+ERROR_PAGE = "/index.html"                        # frontend page opened when login fails (gets ?code=...)
+COOKIE_SAMESITE = "None"                          # "None" if frontend is on a different address, "Lax" if the same
+PORT = 5030
+# ======================================================
 
 app = Flask(__name__)
-app.secret_key = os.environ["FLASK_SECRET_KEY"]
-app.permanent_session_lifetime = timedelta(minutes=int(os.environ.get("SESSION_LIFETIME_MINUTES", "30")))
-app.config.update(
-    SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SAMESITE=SAMESITE,
-    SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE", "true").lower() == "true" or SAMESITE == "None",
-    SESSION_COOKIE_DOMAIN=os.environ.get("SESSION_COOKIE_DOMAIN") or None,
-)
+app.secret_key = SECRET_KEY
+app.permanent_session_lifetime = timedelta(minutes=30)
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE=COOKIE_SAMESITE,
+                  SESSION_COOKIE_SECURE=True)
 CORS(app, origins=[FRONTEND_URL], supports_credentials=True,
      allow_headers=["Content-Type"], methods=["GET", "POST", "OPTIONS"])
 
 
-def login_required(view):
+def login_required(view):                          # use on any API that needs a signed-in user
     @wraps(view)
     def wrapped(*a, **k):
-        if not session.get("email") or session.get("hd") != WORKSPACE_DOMAIN:
+        if not session.get("email"):
             return jsonify({"error": "not_authenticated"}), 401
         return view(*a, **k)
     return wrapped
 
 
-def _safe_next(raw):
-    """Frontend path only - blocks open redirects."""
+def safe_next(raw):
     if raw and raw.startswith("/") and not raw.startswith("//") and "\\" not in raw:
         return raw
-    return DEFAULT_NEXT
+    return AFTER_LOGIN_PAGE
 
 
-def _fail(code):
-    return redirect(f"{FRONTEND_URL}{ERROR_PATH}?" + urlencode({"code": code}))
+def fail(code):
+    return redirect(FRONTEND_URL + ERROR_PAGE + "?" + urlencode({"code": code}))
 
 
 @app.route("/")
-def auth_login():
+def root():
+    # Google comes back to this same address with ?code=... ; otherwise this starts the sign-in.
+    if request.args.get("code") or request.args.get("error") or request.args.get("state"):
+        return finish_login()
     state = secrets.token_urlsafe(24)
-    session["oauth_state"] = state
-    session["login_next"] = _safe_next(request.args.get("next"))
-    q = {"client_id": GOOGLE_CLIENT_ID, "redirect_uri": GOOGLE_REDIRECT_URL, "response_type": "code",
-         "scope": "openid email profile", "hd": WORKSPACE_DOMAIN,  # hd is only a hint; enforced below
-         "state": state, "prompt": "select_account"}
+    session["state"] = state
+    session["next"] = safe_next(request.args.get("next"))
+    q = {"client_id": GOOGLE_CLIENT_ID, "redirect_uri": SITE_URL, "response_type": "code",
+         "scope": "openid email profile", "hd": WORKSPACE_DOMAIN, "state": state,
+         "prompt": "select_account"}
     return redirect("https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(q))
 
 
-@app.route("/auth/callback")
-def auth_callback():
+def finish_login():
     if request.args.get("error"):
-        return _fail("cancelled")
-    state = request.args.get("state")
-    if not state or state != session.pop("oauth_state", None):
-        return _fail("session_expired")
+        return fail("cancelled")
+    if not request.args.get("state") or request.args.get("state") != session.pop("state", None):
+        return fail("session_expired")
     code = request.args.get("code")
     if not code:
-        return _fail("failed")
+        return fail("failed")
 
-    # 1. exchange the code for an id_token (server to server, uses the client secret)
     tr = requests.post("https://oauth2.googleapis.com/token", timeout=10, data={
         "code": code, "client_id": GOOGLE_CLIENT_ID, "client_secret": GOOGLE_CLIENT_SECRET,
-        "redirect_uri": GOOGLE_REDIRECT_URL, "grant_type": "authorization_code"})
+        "redirect_uri": SITE_URL, "grant_type": "authorization_code"})
     id_token = tr.json().get("id_token") if tr.ok else None
     if not id_token:
-        return _fail("failed")
+        return fail("failed")
 
-    # 2. let Google verify the signature and return the claims
-    ti = requests.get("https://www.googleapis.com/oauth2/v3/tokeninfo", params={"id_token": id_token}, timeout=10)
+    ti = requests.get("https://www.googleapis.com/oauth2/v3/tokeninfo",
+                      params={"id_token": id_token}, timeout=10)
     if ti.status_code != 200:
-        return _fail("failed")
+        return fail("failed")
     claims = ti.json()
-
-    # 3. our own checks
     if claims.get("aud") != GOOGLE_CLIENT_ID:
-        return _fail("failed")
-    if claims.get("hd") != WORKSPACE_DOMAIN:          # personal Gmail has no hd at all
-        return _fail("not_workspace_account")
+        return fail("failed")
+    if claims.get("hd") != WORKSPACE_DOMAIN:       # personal Gmail has no "hd"
+        return fail("not_workspace_account")
 
-    nxt = session.pop("login_next", DEFAULT_NEXT)
+    nxt = session.pop("next", AFTER_LOGIN_PAGE)
     session.clear()
     session.permanent = True
     session.update(email=claims.get("email"), given_name=claims.get("given_name", ""),
                    family_name=claims.get("family_name", ""), hd=claims["hd"])
     return redirect(FRONTEND_URL + nxt)
-
-
-@app.route("/auth/logout", methods=["POST"])
-def auth_logout():
-    session.clear()
-    return jsonify({"ok": True})
 
 
 @app.route("/api/me")
@@ -128,5 +104,11 @@ def me():
                     "name": f"{session.get('given_name', '')} {session.get('family_name', '')}".strip()})
 
 
+@app.route("/auth/logout", methods=["POST"])
+def logout():
+    session.clear()
+    return jsonify({"ok": True})
+
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", debug="True")
+    app.run(host="0.0.0.0", port=PORT)
