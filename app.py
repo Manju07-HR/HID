@@ -33,6 +33,26 @@ Full flow implemented (see the architecture doc for the diagrammed version):
     POST /origo/callback        -> PASS_ISSUING / PASS_ACTIVE / PASS_ISSUE_FAILED /
                                     PASS_REVOKED / PASS_USER_REVOKED
     register_callback()         -> real two-step Filter -> Callback registration
+
+  Connector (iSecure push, async — see connector.py):
+    Flask cannot reach iSecure directly (192.168.1.40 is inside your office
+    LAN; Flask runs in the cloud). So PASS_ACTIVE / PASS_REVOKED no longer
+    call iSecure themselves — they just build the payload and queue a job:
+      GET  /connector/pending-syncs  -> Connector polls this (own API key)
+      POST /connector/ack/<job_id>   -> Connector reports success/failure
+      GET  /admin/jobs               -> admin-key debug view of the queue
+    connector.py (separate script, run on a PC on iSecure's LAN) polls the
+    first endpoint, executes the real POST against iSecure locally, and acks.
+
+  iSecure employee lifecycle (2026-09-21 revision):
+    A pass going ACTIVE always enqueues add_employee (first time ever for
+    this Empcode) or update_employee (every time after) — see is_update
+    below. A pass going REVOKED/USER_REVOKED enqueues deactivate_employee,
+    NOT a delete/remove — AeroEmployee/Remove was an UNCONFIRMED guess and
+    does not actually exist on this iSecure instance. Deactivating keeps the
+    Empcode record alive in iSecure with Status set to Inactive, so a later
+    re-issue for the SAME Empcode correctly goes out as update_employee
+    (Status back to "Active" + fresh CardNumbers), never add_employee again.
 """
 
 import base64
@@ -58,6 +78,30 @@ load_dotenv()  # reads .env in the same folder, if present, into os.environ
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("origo-wallet-backend")
+
+# --------------------------------------------------------------------------
+# File logging with a loud, unambiguous startup banner. BASE_DIR resolves
+# via os.path.abspath so it's correct no matter what directory you launch
+# from. If you don't see the two [startup] lines below in your terminal or
+# journalctl output when this process starts, you are not running this file.
+# --------------------------------------------------------------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_FILE_PATH = os.environ.get("LOG_FILE_PATH", os.path.join(BASE_DIR, "app.log"))
+
+print(f"[startup] app.py file location : {os.path.abspath(__file__)}", flush=True)
+print(f"[startup] Log file target      : {LOG_FILE_PATH}", flush=True)
+
+try:
+    _file_handler = logging.FileHandler(LOG_FILE_PATH)
+    _file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    _file_handler.setLevel(logging.INFO)
+    logging.getLogger().addHandler(_file_handler)  # root logger, so werkzeug/gunicorn logs land here too
+    print(f"[startup] File logging ACTIVE  -> {LOG_FILE_PATH}", flush=True)
+    logging.getLogger().info("=== app.py started — logging to %s ===", LOG_FILE_PATH)
+except OSError as e:
+    print(f"[startup] FILE LOGGING FAILED  : {e}", flush=True)
+    print(f"[startup] Check write permission on: {os.path.dirname(LOG_FILE_PATH)}", flush=True)
+    log.warning("Could not open log file at %s (%s) — file logging disabled, stdout only", LOG_FILE_PATH, e)
 
 app = Flask(__name__, static_folder="static")
 app.secret_key = os.environ["FLASK_SECRET_KEY"]  # required — signs the session cookie
@@ -112,19 +156,10 @@ APPLICATION_VERSION = os.environ.get("APPLICATION_VERSION", "V2.2_R2")
 CONTENT_TYPE_CM = "application/vnd.hidglobal.origo.credential-management-3.0+json"
 CONTENT_TYPE_SCIM = "application/scim+json"
 
-# Used for TWO different things — kept clearly separate throughout this file:
-#  1. Wallet-linking sign-in (existing /v2/provision GOOGLE_WALLET branch) —
-#     proves which Google account a card should be pushed into.
-#  2. IAM login (/login, new) — proves the person is a real Workspace employee.
-# Same OAuth client can serve both; each needs its own redirect URI registered
-# in Google Cloud Console.
 GOOGLE_CLIENT_ID = os.environ["GOOGLE_CLIENT_ID"]
 GOOGLE_CLIENT_SECRET = os.environ["GOOGLE_CLIENT_SECRET"]
 GOOGLE_REDIRECT_URL = os.environ["GOOGLE_REDIRECT_URL"]  # wallet-linking redirect (existing)
 
-# --------------------------------------------------------------------------
-# IAM / SSO (Google Workspace) — new
-# --------------------------------------------------------------------------
 WORKSPACE_DOMAIN = os.environ["WORKSPACE_DOMAIN"]  # e.g. "datalogicsindia.com" — the hd check
 GOOGLE_LOGIN_REDIRECT_URL = os.environ.get(
     "GOOGLE_LOGIN_REDIRECT_URL", os.environ.get("FRONTEND_BASE_URL", "") + "/login/callback"
@@ -141,27 +176,34 @@ SMTP_PASS = os.environ.get("SMTP_PASS", "")
 FROM_EMAIL = os.environ.get("FROM_EMAIL", SMTP_USER)
 
 ORIGO_WEBHOOK_SECRET = os.environ.get("ORIGO_WEBHOOK_SECRET", "")
-# Where Origo should actually POST events. Defaults to the webhook.site URL
-# you gave for testing — point this at FRONTEND_BASE_URL + "/origo/callback"
-# once you're ready to receive callbacks on your own server instead.
 ORIGO_CALLBACK_TARGET_URL = os.environ.get(
-    "ORIGO_CALLBACK_TARGET_URL", "https://webhook.site/ab14f29c-c1d9-4717-a530-d4c68855cc32"
+    "ORIGO_CALLBACK_TARGET_URL", "https://webhook.site/66f55fcc-b65f-4e65-89bc-81c3b9a8e575"
 )
 
-# Minimal placeholder admin auth for /admin/passes — swap for your real
-# internal admin auth; this is intentionally simple (shared header key).
 ADMIN_API_KEY = os.environ.get("ADMIN_API_KEY", "")
+
+CONNECTOR_API_KEY = os.environ.get("CONNECTOR_API_KEY", "")
 
 # --------------------------------------------------------------------------
 # iSecure (isecure_api)
 # --------------------------------------------------------------------------
-ISECURE_BASE_URL = os.environ.get("ISECURE_BASE_URL", "http://192.168.1.21/isecure_api")
+ISECURE_BASE_URL = os.environ.get("ISECURE_BASE_URL", "http://192.168.1.40/isecure_api")
 ISECURE_ADD_EMPLOYEE_URL = f"{ISECURE_BASE_URL}/AeroEmployee/Add"
 ISECURE_GET_CARDS_URL = f"{ISECURE_BASE_URL}/Cards/GetAll"
-# UNCONFIRMED — guessed from the Add endpoint's naming convention. Confirm the
-# real path with whoever owns isecure_api before relying on PASS_REVOKED handling.
-ISECURE_REMOVE_EMPLOYEE_URL = os.environ.get(
-    "ISECURE_REMOVE_EMPLOYEE_URL", f"{ISECURE_BASE_URL}/AeroEmployee/Remove"
+# CONFIRMED real endpoint, 2026-09-21 — replaces the old UNCONFIRMED "Remove"
+# guess, which does not exist on this iSecure instance. Deactivate takes a
+# JSON ARRAY of Empcodes as its body (not an object) — e.g. ["NewApi01"] —
+# and flips Status to Inactive without deleting the underlying record.
+ISECURE_DEACTIVATE_EMPLOYEE_URL = os.environ.get(
+    "ISECURE_DEACTIVATE_EMPLOYEE_URL", f"{ISECURE_BASE_URL}/AeroEmployee/DeactivateEmployee"
+)
+# Confirmed real endpoint/payload shape, 2026-09-21 — Update accepts a
+# PARTIAL body: only Empcode is always required, every other field is only
+# sent when it's actually changing. Used both for normal field updates AND
+# to reactivate a previously-deactivated Empcode by setting Status back to
+# "Active" alongside fresh CardNumbers.
+ISECURE_UPDATE_EMPLOYEE_URL = os.environ.get(
+    "ISECURE_UPDATE_EMPLOYEE_URL", f"{ISECURE_BASE_URL}/AeroEmployee/Update"
 )
 
 ISECURE_COMPANY = os.environ.get("ISECURE_COMPANY", "Datalogics India")
@@ -173,9 +215,6 @@ ISECURE_USERNAME = os.environ.get("ISECURE_USERNAME", "apiadmin")
 ISECURE_PASSWORD = os.environ.get("ISECURE_PASSWORD", "apiadmin123")
 ISECURE_AUTH = (ISECURE_USERNAME, ISECURE_PASSWORD)
 
-# Dropdown choices for /complete-profile. Not guessed as a single fixed pair
-# anymore since profile data is now per-employee — set the real list for your
-# org here or via env.
 ISECURE_DEPARTMENTS = [d.strip() for d in os.environ.get(
     "ISECURE_DEPARTMENTS", "Developer,QA,Sales,HR,Operations,Support"
 ).split(",") if d.strip()]
@@ -183,23 +222,9 @@ ISECURE_LOCATIONS = [l.strip() for l in os.environ.get(
     "ISECURE_LOCATIONS", "Bangaluru,Chennai,Mumbai,Delhi"
 ).split(",") if l.strip()]
 
-# Bare 10-digit Indian mobile, no country code / dashes / spaces. Adjust if
-# your workforce isn't India-only.
 ISECURE_MOBILE_REGEX = os.environ.get("ISECURE_MOBILE_REGEX", r"^[6-9]\d{9}$")
 
 
-# --------------------------------------------------------------------------
-# Local storage — NO DATABASE. Two lightweight, dependency-free stores:
-#
-# 1. A plain JSON file, only for Gender — the one field HID's schema has
-#    nowhere to hold. Everything else (Mobile/Department/Location) lives in
-#    HID itself via SCIM, and pass status is read live from HID's API each
-#    time rather than cached locally — so there's no "passes" table anymore.
-#
-# 2. An in-memory call log (resets on restart) for the /admin/events viewer —
-#    not persisted anywhere, just a rolling window of recent activity for
-#    debugging, which is all that was asked for.
-# --------------------------------------------------------------------------
 import threading
 from collections import deque
 
@@ -226,7 +251,32 @@ def get_local_gender(hid_user_id: str) -> str:
 def set_local_gender(hid_user_id: str, gender: str) -> None:
     with _profile_lock:
         data = _load_profiles()
-        data[hid_user_id] = {"gender": gender, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        entry = data.get(hid_user_id, {})  # merge, don't overwrite — was clobbering isecure_synced before
+        entry["gender"] = gender
+        entry["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        data[hid_user_id] = entry
+        with open(PROFILE_STORE_PATH, "w") as f:
+            json.dump(data, f, indent=2)
+
+
+def has_synced_to_isecure(hid_user_id: str) -> bool:
+    """True once an add_employee job for this user has been successfully
+    acked by the Connector at least once. Drives the Add-vs-Update decision
+    in push_employee_to_isecure() below. Stays True even after a deactivation
+    — a deactivated Empcode still exists in iSecure (just Status: Inactive),
+    so re-issuing for the same person must go out as update_employee (which
+    sets Status back to "Active"), never add_employee again."""
+    with _profile_lock:
+        return bool(_load_profiles().get(hid_user_id, {}).get("isecure_synced"))
+
+
+def mark_synced_to_isecure(hid_user_id: str) -> None:
+    with _profile_lock:
+        data = _load_profiles()
+        entry = data.get(hid_user_id, {})
+        entry["isecure_synced"] = True
+        entry["isecure_synced_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        data[hid_user_id] = entry
         with open(PROFILE_STORE_PATH, "w") as f:
             json.dump(data, f, indent=2)
 
@@ -237,8 +287,6 @@ _event_log_lock = threading.Lock()
 
 
 def log_event(kind: str, detail: str) -> None:
-    """In-memory only — for the /admin/events viewer. Not a database, not
-    persisted to disk, resets on every restart. Purely a debugging aid."""
     with _event_log_lock:
         _event_log.appendleft({
             "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
@@ -248,8 +296,147 @@ def log_event(kind: str, detail: str) -> None:
 
 
 # --------------------------------------------------------------------------
-# Token caching — mirrors CacheTokenService.java (simple TTL cache)
+# Connector job queue
 # --------------------------------------------------------------------------
+JOBS_STORE_PATH = os.environ.get(
+    "JOBS_STORE_PATH", os.path.join(os.path.dirname(__file__), "sync_jobs.json")
+)
+_jobs_lock = threading.Lock()
+
+JOB_MAX_ATTEMPTS = int(os.environ.get("JOB_MAX_ATTEMPTS", "20"))
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _load_jobs() -> dict:
+    if not os.path.exists(JOBS_STORE_PATH):
+        return {}
+    try:
+        with open(JOBS_STORE_PATH, "r") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError):
+        log.error("sync_jobs.json unreadable/corrupt — treating as empty")
+        return {}
+
+
+def _save_jobs(jobs: dict) -> None:
+    with open(JOBS_STORE_PATH, "w") as f:
+        json.dump(jobs, f, indent=2)
+
+
+def enqueue_sync_job(action: str, payload) -> str:
+    """Queues a job for the Connector instead of Flask calling iSecure
+    itself. `action` is one of "add_employee" / "update_employee" /
+    "deactivate_employee"; `payload` is the exact JSON body the Connector
+    should POST to the matching iSecure endpoint (see ISECURE_*_URL). NOTE:
+    payload is a dict for add/update, but a plain LIST of Empcodes for
+    deactivate — DeactivateEmployee's body shape is an array, not an object."""
+    job_id = uuid.uuid4().hex
+    with _jobs_lock:
+        jobs = _load_jobs()
+        jobs[job_id] = {
+            "jobId": job_id,
+            "action": action,
+            "payload": payload,
+            "status": "pending",
+            "attempts": 0,
+            "createdAt": _now_iso(),
+            "updatedAt": _now_iso(),
+            "result": None,
+            "error": None,
+        }
+        _save_jobs(jobs)
+    log.info("Queued iSecure job %s (%s) for Connector pickup: %s", job_id, action, payload)
+    log_event("job_queued", f"job={job_id} action={action}")
+    return job_id
+
+
+def get_pending_jobs() -> list:
+    with _jobs_lock:
+        jobs = _load_jobs()
+        pending = []
+        changed = False
+        for job in jobs.values():
+            if job["status"] != "pending":
+                continue
+            job["attempts"] += 1
+            job["updatedAt"] = _now_iso()
+            changed = True
+            if job["attempts"] > JOB_MAX_ATTEMPTS:
+                job["status"] = "failed"
+                job["error"] = job.get("error") or (
+                    f"gave up after {JOB_MAX_ATTEMPTS} poll attempts with no Connector ack "
+                    f"(Connector likely offline or unreachable)"
+                )
+                log.error("Job %s (%s) exceeded max attempts — marking failed", job["jobId"], job.get("action"))
+                short_action = job.get("action", "unknown").replace("_employee", "")
+                log_event(f"isecure_{short_action}_failed",
+                           f"user={_job_empcode(job)} job={job['jobId']} error=connector_gave_up")
+                continue
+            pending.append(dict(job))
+        if changed:
+            _save_jobs(jobs)
+    pending.sort(key=lambda j: j["createdAt"])
+    return pending
+
+
+def _job_empcode(job: dict) -> str:
+    """payload is a dict {"Empcode": ...} for add/update, or a bare list
+    ["Empcode"] for deactivate — this reads either shape."""
+    payload = job.get("payload")
+    if isinstance(payload, dict):
+        return payload.get("Empcode")
+    if isinstance(payload, list) and payload:
+        return payload[0]
+    return None
+
+
+def ack_sync_job(job_id: str, success: bool, result=None, error: str = None) -> bool:
+    with _jobs_lock:
+        jobs = _load_jobs()
+        job = jobs.get(job_id)
+        if job is None:
+            return False
+        job["status"] = "acked" if success else "failed"
+        job["result"] = result
+        job["error"] = error
+        job["updatedAt"] = _now_iso()
+        _save_jobs(jobs)
+
+    action = job.get("action", "unknown")
+    empcode = _job_empcode(job)
+
+    # On a successful add_employee ack, remember it so the NEXT sync for this
+    # same employee goes out as an update_employee job instead of add_employee
+    # again.
+    #
+    # deactivate_employee deliberately does NOT reset this flag. A
+    # deactivated Empcode still exists in iSecure (Status: Inactive, record
+    # intact) — it was never removed/deleted. So the next sync for the same
+    # person (a re-issue) must still go out as update_employee, which sets
+    # Status back to "Active" and refreshes CardNumbers. Only add_employee
+    # sets the flag; nothing unsets it once True.
+    if success and action == "add_employee" and empcode:
+        mark_synced_to_isecure(empcode)
+        log.info("Marked %s as synced to iSecure (future syncs will use Update)", empcode)
+
+    # Per-action event name (isecure_add_ok / isecure_update_failed / etc.) so
+    # /admin/events shows EXACTLY what happened without opening /admin/jobs —
+    # e.g. "isecure_deactivate_failed" tells you immediately that a revoke
+    # didn't deactivate in iSecure, rather than a generic "job_failed" that
+    # could mean any of the three actions.
+    short_action = action.replace("_employee", "")  # add / update / deactivate
+    event_kind = f"isecure_{short_action}_{'ok' if success else 'failed'}"
+    detail = f"user={empcode} job={job_id}" + (f" error={error}" if error else "")
+    log_event(event_kind, detail)
+
+    log.info("Job %s (%s, user=%s) %s%s", job_id, action, empcode,
+              "ACKED OK" if success else "FAILED", f" — {error}" if error else "")
+    return True
+
+
 _token_cache = {"token": None, "exp": 0}
 
 
@@ -300,7 +487,6 @@ def scim_headers() -> dict:
 
 @app.route("/debug/token", methods=["GET"])
 def debug_token():
-    """Temporary — test the auth exchange in isolation. Remove before real prod use."""
     try:
         token = get_access_token()
         return jsonify({"ok": True, "token_prefix": token[:20] + "...", "token_length": len(token)})
@@ -308,11 +494,6 @@ def debug_token():
         return jsonify({"ok": False, "status": e.response.status_code, "body": e.response.text}), 200
 
 
-# ============================================================================
-# IAM / SSO — Google Workspace login (distinct from the wallet-linking
-# sign-in further down). This is what proves "who the employee is" before
-# they can request a pass for themselves.
-# ============================================================================
 BRAND_NAME = os.environ.get("BRAND_NAME", "Datalogics")
 
 _APPLE_WALLET_ICON = """<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="white" stroke-width="1.6"><rect x="2" y="7" width="20" height="13" rx="2.5"/><path d="M7 7V5a5 5 0 0 1 10 0v2"/></svg>"""
@@ -320,10 +501,6 @@ _GOOGLE_WALLET_ICON = """<svg viewBox="0 0 24 24" width="20" height="20"><rect x
 
 
 def render_branded_page(headline: str, subtext: str = "", tone: str = "info", body_html: str = "") -> str:
-    """Shared page shell matching the reference design: dark wave background
-    image, centered white card, real Datalogics logo top-left. Used for every
-    user-facing message from here on — no more raw JSON for anything a
-    browser renders."""
     tone_colors = {"info": "#1a1a2e", "error": "#7a1f2b", "success": "#1f6e43"}
     accent = tone_colors.get(tone, "#1a1a2e")
     return f"""
@@ -359,8 +536,6 @@ def render_branded_page(headline: str, subtext: str = "", tone: str = "info", bo
 
 
 def _safe_next_path(raw: str) -> str:
-    """Only allow relative paths as a redirect target — avoids an open redirect
-    via a crafted ?next= value."""
     if raw and raw.startswith("/") and not raw.startswith("//"):
         return raw
     return "/request-pass"
@@ -377,7 +552,7 @@ def login():
         "redirect_uri": GOOGLE_LOGIN_REDIRECT_URL,
         "response_type": "code",
         "scope": "openid email profile",
-        "hd": WORKSPACE_DOMAIN,   # hint only — NOT a hard restriction by itself
+        "hd": WORKSPACE_DOMAIN,
         "state": state,
         "prompt": "select_account",
     }
@@ -423,8 +598,6 @@ def login_callback():
         return render_branded_page("Sign-in Failed", "Please try again.", tone="error",
                                     body_html='<a href="/login">Back to sign in</a>'), 400
 
-    # Verify the same way the existing wallet-linking code already does —
-    # Google's tokeninfo endpoint validates the signature and returns claims.
     tokeninfo = requests.get(
         "https://www.googleapis.com/oauth2/v3/tokeninfo",
         params={"id_token": id_token_raw},
@@ -479,13 +652,6 @@ def login_required(view):
     return wrapped
 
 
-# ============================================================================
-# HID Users (SCIM) — find-or-create, and reading/writing profile fields.
-# Field names below (externalId, phoneNumbers[].value, the enterprise
-# extension's department / workplaceLocation) are taken directly from the
-# "Create User - Corporate" and "Get User Details by UserID" bodies in your
-# Postman collection.
-# ============================================================================
 ENTERPRISE_EXT = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
 
 
@@ -502,10 +668,6 @@ def get_hid_user(user_id: str) -> dict:
 
 
 def search_hid_user_by_external_id(external_id: str):
-    """Returns the matching user's SCIM id, or None. Body shape confirmed
-    against "Search Users by External ID" in the collection. The collection
-    has no captured example response, so this defensively handles both
-    "Resources" (standard SCIM ListResponse) and a plain top-level list."""
     resp = requests.post(
         f"{USERS_URL}/organization/{ORGANIZATION_ID}/users/.search",
         headers=scim_headers(),
@@ -559,12 +721,6 @@ def find_or_create_hid_user(email: str, given_name: str, family_name: str) -> st
 
 
 def update_hid_user_profile(hid_user_id: str, mobile: str, department: str, location: str) -> None:
-    """PUT requires a body matching the "Update Existing User" schema — confirmed
-    from the collection, this does NOT include "id" or "meta" (the id is in the
-    URL). The previous version of this function PUT the raw GET response back,
-    which includes those server-managed fields and got rejected as malformed.
-    This builds a clean body from only the fields the real update schema uses,
-    fetching first only to preserve existing values we're not touching."""
     current = get_hid_user(hid_user_id)
 
     body = {k: current[k] for k in
@@ -612,10 +768,6 @@ def profile_is_complete(hid_user_id: str) -> bool:
     return hid_profile_fields_present(hid_user) and bool(get_local_gender(hid_user_id))
 
 
-# ============================================================================
-# /complete-profile — required before a pass can be created for a new/
-# incomplete user. No defaults anywhere in here; every field is validated.
-# ============================================================================
 def _profile_form_html(errors=None, values=None):
     errors = errors or {}
     values = values or {}
@@ -626,39 +778,97 @@ def _profile_form_html(errors=None, values=None):
         )
 
     def err(field):
-        return f'<p style="color:#b00020;margin:2px 0 8px;">{errors[field]}</p>' if field in errors else ""
+        return (
+            f'<p style="color:#c0392b;font-size:13px;margin:6px 0 0;">{errors[field]}</p>'
+            if field in errors else ""
+        )
+
+    def err_border(field):
+        return "border-color:#c0392b;" if field in errors else ""
+
+    gender_checked_m = "checked" if values.get("gender") == "M" else ""
+    gender_checked_f = "checked" if values.get("gender") == "F" else ""
 
     return f"""
-    <html><head><title>Complete your profile</title></head>
-    <body style="font-family:sans-serif;max-width:420px;margin:60px auto;">
-      <h2>Complete your profile</h2>
-      <p>Required once, before your access pass can be issued.</p>
-      <form method="POST" action="/complete-profile">
-        <label>Mobile (10 digits, no country code)</label><br>
-        <input name="mobile" value="{values.get('mobile','')}" style="width:100%;padding:6px;"><br>
-        {err('mobile')}
+    <html><head><title>{BRAND_NAME} — Complete your profile</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>
+      * {{ box-sizing: border-box; }}
+      body {{
+        margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+        font-family: -apple-system, Segoe UI, Roboto, sans-serif;
+        background: #f2f2f4; padding: 24px;
+      }}
+      .card {{
+        background: #fff; border-radius: 20px; padding: 36px 32px; max-width: 380px; width: 100%;
+        box-shadow: 0 8px 30px rgba(0,0,0,0.08);
+      }}
+      h1 {{ font-size: 24px; color: #1a1a2e; margin: 0 0 8px; font-weight: 700; }}
+      p.sub {{ color: #8a8a94; font-size: 14px; line-height: 1.5; margin: 0 0 28px; }}
+      label.field-label {{ display: block; font-size: 13px; font-weight: 600; color: #1a1a2e; margin: 0 0 6px; }}
+      .field {{ margin-bottom: 18px; }}
+      input[type="text"], select {{
+        width: 100%; padding: 13px 14px; font-size: 15px; color: #1a1a2e;
+        border: 1px solid #e2e2e6; border-radius: 10px; background: #fafafa;
+        appearance: none; -webkit-appearance: none;
+        font-family: inherit;
+      }}
+      select {{
+        background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='8'><path d='M1 1l5 5 5-5' stroke='%238a8a94' stroke-width='1.5' fill='none' fill-rule='evenodd'/></svg>");
+        background-repeat: no-repeat; background-position: right 14px center; padding-right: 36px;
+      }}
+      input:focus, select:focus {{ outline: none; border-color: #1a1a2e; background: #fff; }}
+      .gender-row {{ display: flex; gap: 20px; padding: 4px 0; }}
+      .gender-row label {{ display: flex; align-items: center; gap: 8px; font-size: 15px; color: #1a1a2e; cursor: pointer; }}
+      .gender-row input {{ width: 18px; height: 18px; accent-color: #1a1a2e; }}
+      button {{
+        width: 100%; padding: 16px; margin-top: 8px; font-size: 16px; font-weight: 600;
+        color: #fff; background: #1a1a2e; border: none; border-radius: 999px; cursor: pointer;
+      }}
+      button:hover {{ background: #000; }}
+    </style></head>
+    <body>
+      <div class="card">
+        <h1>Your Details</h1>
+        <p class="sub">Please complete the following to generate your pass.</p>
+        <form method="POST" action="/complete-profile">
+          <div class="field">
+            <label class="field-label">Mobile Number</label>
+            <input type="text" name="mobile" placeholder="90000 00000"
+                   value="{values.get('mobile','')}" style="{err_border('mobile')}">
+            {err('mobile')}
+          </div>
 
-        <label>Gender</label><br>
-        <label><input type="radio" name="gender" value="M" {"checked" if values.get('gender')=='M' else ''}> Male</label>
-        <label style="margin-left:16px;"><input type="radio" name="gender" value="F" {"checked" if values.get('gender')=='F' else ''}> Female</label><br>
-        {err('gender')}
+          <div class="field">
+            <label class="field-label">Gender</label>
+            <div class="gender-row">
+              <label><input type="radio" name="gender" value="M" {gender_checked_m}> Male</label>
+              <label><input type="radio" name="gender" value="F" {gender_checked_f}> Female</label>
+            </div>
+            {err('gender')}
+          </div>
 
-        <label>Department</label><br>
-        <select name="department" style="width:100%;padding:6px;">
-          <option value="">-- select --</option>
-          {opt(ISECURE_DEPARTMENTS, values.get('department',''))}
-        </select><br>
-        {err('department')}
+          <div class="field">
+            <label class="field-label">Department</label>
+            <select name="department" style="{err_border('department')}">
+              <option value="">Select department</option>
+              {opt(ISECURE_DEPARTMENTS, values.get('department',''))}
+            </select>
+            {err('department')}
+          </div>
 
-        <label>Location</label><br>
-        <select name="location" style="width:100%;padding:6px;">
-          <option value="">-- select --</option>
-          {opt(ISECURE_LOCATIONS, values.get('location',''))}
-        </select><br>
-        {err('location')}
+          <div class="field">
+            <label class="field-label">Location</label>
+            <select name="location" style="{err_border('location')}">
+              <option value="">Select location</option>
+              {opt(ISECURE_LOCATIONS, values.get('location',''))}
+            </select>
+            {err('location')}
+          </div>
 
-        <br><button type="submit" style="padding:8px 20px;">Save and continue</button>
-      </form>
+          <button type="submit">Submit Details</button>
+        </form>
+      </div>
     </body></html>
     """
 
@@ -698,18 +908,10 @@ def complete_profile_submit():
     return redirect("/request-pass")
 
 
-# ============================================================================
-# Self-service pass request — the recommended primary path.
-# ============================================================================
 DEFAULT_PASS_TEMPLATE_ID = os.environ.get("DEFAULT_PASS_TEMPLATE_ID", "")
 
 
 def list_passes_for_user(hid_user_id: str) -> list:
-    """GET /pass?user-id=... — confirmed real endpoint and response shape:
-    {"passes": [{"id","userId","status","passTemplateId","updateStatus"}, ...]}.
-    Status values here are unprefixed (CREATED/ACTIVE/REVOKED/...), unlike the
-    callback filterSet's PASS_* names — confirmed from a real captured example
-    in your collection."""
     resp = requests.get(
         f"{CREDENTIAL_MGMT_URL}/organization/{ORGANIZATION_ID}/pass",
         headers=origo_auth_headers(CONTENT_TYPE_CM),
@@ -734,17 +936,10 @@ def get_pass_details(pass_id: str) -> dict:
     return resp.json()
 
 
-# Statuses that mean the pass is dead — safe to create a fresh one. Anything
-# else (CREATED, ISSUE_INITIATED, ISSUING, ACTIVE, SUSPENDED...) means a live
-# pass already exists and a new one should NOT be created.
 _TERMINAL_PASS_STATUSES = {"CANCELLED", "REVOKED", "USER_REVOKED", "ISSUE_FAILED", "REVOKE_FAILED"}
 
 
 def render_pass_status_page(headline: str, message: str) -> str:
-    """Same visual language as redeem.html (logo, mock-pass card using your
-    real wave/HID image) but for a status message instead of wallet buttons —
-    used when the user already has a pass so we don't need to show them the
-    wallet picker again."""
     return f"""
     <html><head><title>{BRAND_NAME}</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -794,9 +989,6 @@ def request_pass():
     if not profile_is_complete(hid_user_id):
         return redirect("/complete-profile")
 
-    # Check for an existing live pass BEFORE creating a new one — this is the
-    # actual fix: previously this called POST /pass unconditionally on every
-    # visit, creating a duplicate pass each time even if one already existed.
     existing_passes = list_passes_for_user(hid_user_id)
     live_passes = [p for p in existing_passes if p.get("status") not in _TERMINAL_PASS_STATUSES]
 
@@ -810,10 +1002,6 @@ def request_pass():
 
     pending_pass = live_passes[0] if live_passes else None
     if pending_pass:
-        # A pass exists but hasn't been added to a wallet yet. The list
-        # endpoint doesn't include issuanceToken, so try fetching full pass
-        # details — UNCONFIRMED whether that includes it either, since no
-        # sample response was available for this endpoint in your collection.
         details = get_pass_details(pending_pass["id"])
         raw_issuance_token = details.get("issuanceToken")
         if raw_issuance_token:
@@ -831,7 +1019,6 @@ def request_pass():
             "or contact your administrator if you can't find it.",
         )
 
-    # No live pass exists — safe to create a new one.
     resp = requests.post(
         f"{CREDENTIAL_MGMT_URL}/organization/{ORGANIZATION_ID}/pass",
         headers=origo_auth_headers(CONTENT_TYPE_CM),
@@ -859,10 +1046,6 @@ def request_pass():
     return redirect(f"/redeem.html?issuanceCode={issuance_code}")
 
 
-# ============================================================================
-# Admin path — same shape as before, now goes through the same find-or-create
-# + profile-completeness guard as the self-service path.
-# ============================================================================
 def require_admin_key(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
@@ -873,17 +1056,61 @@ def require_admin_key(view):
     return wrapped
 
 
+from admin import admin_bp
+app.register_blueprint(admin_bp)
+
+
+def require_connector_key(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        supplied = request.headers.get("X-Connector-Key")
+        if not CONNECTOR_API_KEY or supplied != CONNECTOR_API_KEY:
+            return jsonify({"error": "unauthorized"}), 401
+        return view(*args, **kwargs)
+    return wrapped
+
+
+_connector_last_seen = {"time": None, "ip": None}
+_connector_last_seen_lock = threading.Lock()
+
+
+@app.route("/connector/pending-syncs", methods=["GET"])
+@require_connector_key
+def connector_pending_syncs():
+    with _connector_last_seen_lock:
+        _connector_last_seen["time"] = _now_iso()
+        _connector_last_seen["ip"] = request.headers.get("X-Forwarded-For", request.remote_addr)
+    log.info("Connector polled from %s", _connector_last_seen["ip"])
+    jobs = get_pending_jobs()
+    return jsonify({"jobs": jobs, "count": len(jobs)})
+
+
+@app.route("/connector/ack/<job_id>", methods=["POST"])
+@require_connector_key
+def connector_ack(job_id):
+    body = request.json or {}
+    success = bool(body.get("success", True))
+    result = body.get("result")
+    error = body.get("error")
+    if not ack_sync_job(job_id, success=success, result=result, error=error):
+        return jsonify({"error": "job_not_found"}), 404
+    return jsonify({"status": "ok"})
+
+
+@app.route("/admin/jobs", methods=["GET"])
+@require_admin_key
+def admin_jobs():
+    with _jobs_lock:
+        jobs = list(_load_jobs().values())
+    jobs.sort(key=lambda j: j["createdAt"], reverse=True)
+    with _connector_last_seen_lock:
+        connector_info = dict(_connector_last_seen)
+    return jsonify({"jobs": jobs, "count": len(jobs), "connector": connector_info})
+
+
 @app.route("/admin/passes", methods=["POST"])
 @require_admin_key
 def create_pass_and_email():
-    """
-    Body: {"userId": "<existing HID userId>", "passTemplateId": "...", "email": "..."}
-    NOTE: this still expects an existing HID userId, same as before — it's the
-    admin-driven path for people already in HID. If you need "admin creates a
-    pass for someone brand new to HID by email," reuse find_or_create_hid_user()
-    the same way /request-pass does; not wired in here to keep this endpoint's
-    contract unchanged from what you've already got scripts/tools calling.
-    """
     body = request.json
     user_id = body["userId"]
     pass_template_id = body["passTemplateId"]
@@ -922,7 +1149,7 @@ def create_pass_and_email():
     isecure_result = None
     try:
         isecure_result = sync_employee_to_isecure(user_id=user_id, credentials=data.get("credentials", []))
-    except requests.exceptions.RequestException as e:
+    except Exception as e:
         log.error("iSecure sync failed for user %s: %s", user_id, e)
 
     send_redeem_email(recipient_email, redeem_link)
@@ -951,11 +1178,6 @@ def send_redeem_email(to_email: str, redeem_link: str):
     log.info("Redeem email sent to %s", to_email)
 
 
-# ============================================================================
-# iSecure sync — strict validator, no defaults. Replaces the old
-# ISECURE_DEFAULT_GENDER fallback and best-effort mobile cleanup entirely:
-# if a required field isn't present and valid, the sync simply does not run.
-# ============================================================================
 def build_isecure_card_numbers(credentials: list) -> list:
     card_numbers = []
     for cred in credentials or []:
@@ -967,21 +1189,7 @@ def build_isecure_card_numbers(credentials: list) -> list:
     return card_numbers
 
 
-def verify_card_in_isecure(card_no: str) -> None:
-    try:
-        resp = requests.get(ISECURE_GET_CARDS_URL, auth=ISECURE_AUTH, timeout=10)
-        resp.raise_for_status()
-        payload = resp.json()
-        rows = payload if isinstance(payload, list) else payload.get("data") or payload.get("Cards") or []
-        match = next((c for c in rows if str(c.get("CardNo")) == str(card_no)), None)
-        if match is None:
-            log.warning("iSecure: card %s not found via Cards/GetAll", card_no)
-    except requests.exceptions.RequestException as e:
-        log.warning("iSecure Cards/GetAll check failed (continuing anyway): %s", e)
-
-
 def validate_isecure_payload_fields(mobile: str, gender: str, department: str, location: str) -> list:
-    """Returns a list of problems; empty list means everything's valid."""
     problems = []
     if not re.match(ISECURE_MOBILE_REGEX, mobile or ""):
         problems.append("Mobile")
@@ -996,7 +1204,14 @@ def validate_isecure_payload_fields(mobile: str, gender: str, department: str, l
 
 def push_employee_to_isecure(hid_user_id: str, name: str, mobile: str, email: str,
                               department: str, location: str, gender: str,
-                              card_numbers: list) -> dict:
+                              card_numbers: list, is_update: bool = False) -> dict:
+    """Builds the exact iSecure Add/Update payload and QUEUES it for the
+    Connector — Flask does not call ISECURE_ADD_EMPLOYEE_URL / iSecure itself.
+    Pass is_update=True if this employee has already been pushed once before
+    (including if they were later deactivated — deactivation does not clear
+    this) and you're re-syncing changed fields (department/location/cards/
+    etc.), or reactivating them (Status is always sent as "Active" here, so
+    an update_employee call also doubles as un-deactivating someone)."""
     if not card_numbers:
         log.warning("iSecure sync skipped for %s — no card number available yet", hid_user_id)
         return {}
@@ -1006,9 +1221,6 @@ def push_employee_to_isecure(hid_user_id: str, name: str, mobile: str, email: st
         log.error("iSecure sync BLOCKED for %s — missing/invalid: %s", hid_user_id, ", ".join(problems))
         log_event("isecure_blocked", f"user={hid_user_id} missing={','.join(problems)}")
         return {"blocked": True, "missing": problems}
-
-    for c in card_numbers:
-        verify_card_in_isecure(c["CardNo"])
 
     payload = {
         "Empcode": hid_user_id,
@@ -1024,39 +1236,32 @@ def push_employee_to_isecure(hid_user_id: str, name: str, mobile: str, email: st
         "CardNumbers": card_numbers,
         "AccessGroupIds": ISECURE_ACCESSGROUPIDS,
     }
-    log.info("Pushing employee to iSecure: %s", payload)
-
-    resp = requests.post(ISECURE_ADD_EMPLOYEE_URL, json=payload, auth=ISECURE_AUTH, timeout=10)
-    if not resp.ok:
-        log.error("iSecure AeroEmployee/Add failed: %s %s", resp.status_code, resp.text)
-        log_event("isecure_add_failed", f"user={hid_user_id} status={resp.status_code}")
-    else:
-        log_event("isecure_add_ok", f"user={hid_user_id} cards={[c['CardNo'] for c in card_numbers]}")
-    resp.raise_for_status()
-    try:
-        return resp.json()
-    except ValueError:
-        return {"raw": resp.text}
+    action = "update_employee" if is_update else "add_employee"
+    job_id = enqueue_sync_job(action, payload)
+    return {"queued": True, "jobId": job_id, "action": action}
 
 
-def remove_employee_from_isecure(hid_user_id: str) -> dict:
-    """UNCONFIRMED endpoint — see ISECURE_REMOVE_EMPLOYEE_URL comment above.
-    Called on PASS_REVOKED / PASS_USER_REVOKED. Wrapped so a 404 here (if the
-    real path differs) just logs loudly instead of crashing the webhook ack."""
-    payload = {"Empcode": hid_user_id}
-    log.info("Removing employee from iSecure (UNCONFIRMED endpoint): %s", payload)
-    resp = requests.post(ISECURE_REMOVE_EMPLOYEE_URL, json=payload, auth=ISECURE_AUTH, timeout=10)
-    if not resp.ok:
-        log.error(
-            "iSecure removal failed (%s %s) — confirm the real remove/deactivate "
-            "endpoint with your ACS vendor, ISECURE_REMOVE_EMPLOYEE_URL is a guess.",
-            resp.status_code, resp.text,
-        )
-    resp.raise_for_status()
-    try:
-        return resp.json()
-    except ValueError:
-        return {"raw": resp.text}
+def deactivate_employee_in_isecure(hid_user_id: str) -> dict:
+    """Queues a deactivate job for the Connector — confirmed real endpoint,
+    2026-09-21 (see ISECURE_DEACTIVATE_EMPLOYEE_URL). REPLACES the old
+    remove_employee_from_isecure()/AeroEmployee/Remove path entirely: Remove
+    was an UNCONFIRMED guess and does not exist on this iSecure instance.
+
+    IMPORTANT: unlike a true remove/delete, this does NOT reset
+    has_synced_to_isecure() — the Empcode record stays alive in iSecure with
+    Status: Inactive, it is not deleted. A later re-issue for the same person
+    must therefore go out as update_employee (which flips Status back to
+    "Active" and refreshes CardNumbers), never add_employee again. That
+    Add-vs-Update decision already reads has_synced_to_isecure() in
+    sync_employee_to_isecure() below, so no extra call is needed here.
+
+    Payload shape is a bare JSON ARRAY of Empcodes, not an object:
+        ["e93b959e-bb07-4fe1-90d7-9206a46c415d"]
+    — different from every other iSecure call in this file, which all send
+    a dict. enqueue_sync_job() and connector.py both handle this."""
+    payload = [hid_user_id]
+    job_id = enqueue_sync_job("deactivate_employee", payload)
+    return {"queued": True, "jobId": job_id, "action": "deactivate_employee"}
 
 
 def sync_employee_to_isecure(user_id: str, credentials: list, fallback_email: str = "") -> dict:
@@ -1081,12 +1286,10 @@ def sync_employee_to_isecure(user_id: str, credentials: list, fallback_email: st
         hid_user_id=user_id, name=full_name, mobile=mobile, email=email,
         department=department, location=location, gender=gender,
         card_numbers=card_numbers,
+        is_update=has_synced_to_isecure(user_id),
     )
 
 
-# ============================================================================
-# Wallet provisioning — unchanged from before.
-# ============================================================================
 @app.route("/origo/webpush/get-details", methods=["GET"])
 def get_details():
     return jsonify({
@@ -1174,90 +1377,128 @@ def build_linking_token_object(sub: str, aud: str) -> str:
     return base64.urlsafe_b64encode(linking_obj.encode()).rstrip(b"=").decode()
 
 
-# ============================================================================
-# Origo callback receiver.
-#
-# HONESTY NOTE: the exact shape of what HID actually POSTs here is still
-# UNCONFIRMED — no sample callback payload exists anywhere in your Postman
-# collection, and none has been captured from a real delivery in this
-# conversation. The shape below (a single object under an "event" key, with
-# event.pass.status etc.) is carried over from HID's Java sample code, same
-# as before. Do not trust any comment claiming this was "confirmed from a
-# real capture" unless you personally verified that against a real payload
-# on webhook.site — treat this whole handler as best-effort until you have.
-#
-# With no local DB, there's also no pass_id -> hidUserId lookup anymore —
-# this relies entirely on the event itself containing a userId directly.
-# ============================================================================
+def _normalize_callback_events(body) -> list:
+    if body is None:
+        return []
+    envelopes = body if isinstance(body, list) else [body]
+    normalized = []
+    for env in envelopes:
+        if not isinstance(env, dict):
+            continue
+        data = env.get("data")
+        if isinstance(data, dict):
+            credentials = data.get("credentials") or []
+            normalized.append({
+                "status": data.get("status"),
+                "userId": data.get("userId"),
+                "credentials": credentials,
+                "platformType": credentials[0].get("platformType") if credentials else None,
+            })
+            continue
+        event = env.get("event", {}) or {}
+        pass_obj = event.get("pass", {}) or {}
+        normalized.append({
+            "status": pass_obj.get("status"),
+            "userId": event.get("userId") or (event.get("user") or {}).get("id") or pass_obj.get("userId"),
+            "credentials": event.get("credential", []),
+            "platformType": event.get("platformType"),
+        })
+    return normalized
+
+
 @app.route("/origo/callback", methods=["POST"])
 def origo_callback():
     if ORIGO_WEBHOOK_SECRET and request.headers.get("X-API-Key") != ORIGO_WEBHOOK_SECRET:
         return jsonify({"error": "unauthorized"}), 401
 
-    event = request.json.get("event", {}) if isinstance(request.json, dict) else {}
-    pass_obj = event.get("pass", {}) or {}
-    status = pass_obj.get("status")
-    platform_type = event.get("platformType")
-    credentials = event.get("credential", [])
-    resolved_user_id = (
-        event.get("userId")
-        or (event.get("user") or {}).get("id")
-        or pass_obj.get("userId")
-    )
+    events = _normalize_callback_events(request.json)
+    if not events:
+        log.warning("Origo callback: empty or unrecognized body: %s", request.json)
 
-    log.info("Origo callback: status=%s platform=%s userId=%s", status, platform_type, resolved_user_id)
-    log_event("callback_received", f"status={status} platform={platform_type} user={resolved_user_id}")
+    for evt in events:
+        status = evt["status"]
+        platform_type = evt["platformType"]
+        credentials = evt["credentials"]
+        resolved_user_id = evt["userId"]
 
-    if status == "PASS_ISSUING":
-        pass  # nothing to sync yet
+        log.info("Origo callback: status=%s platform=%s userId=%s", status, platform_type, resolved_user_id)
+        log_event("callback_received", f"status={status} platform={platform_type} user={resolved_user_id}")
 
-    elif status == "PASS_ACTIVE":
-        try:
-            if resolved_user_id:
-                sync_employee_to_isecure(user_id=resolved_user_id, credentials=credentials)
-            else:
-                log.warning("PASS_ACTIVE callback — could not resolve a userId; event=%s", event)
-        except requests.exceptions.RequestException as e:
-            log.error("iSecure sync on PASS_ACTIVE failed: %s", e)
+        if status == "PASS_ACTIVE":
+            log_event("pass_active", f"user={resolved_user_id}")
+            try:
+                if resolved_user_id:
+                    sync_employee_to_isecure(user_id=resolved_user_id, credentials=credentials)
+                else:
+                    log.warning("PASS_ACTIVE callback — could not resolve a userId; event=%s", evt)
+                    log_event("isecure_skipped_no_userid", f"status=PASS_ACTIVE")
+            except Exception as e:
+                log.error("iSecure sync on PASS_ACTIVE failed: %s", e)
+                log_event("isecure_queue_failed", f"user={resolved_user_id} detail={e}")
 
-    elif status == "PASS_ISSUE_FAILED":
-        log.warning("Pass issuance failed for userId=%s", resolved_user_id)
+        elif status == "PASS_ISSUE_FAILED":
+            log.warning("Pass issuance failed for userId=%s", resolved_user_id)
+            log_event("pass_issue_failed", f"user={resolved_user_id}")
 
-    elif status in ("PASS_REVOKED", "PASS_USER_REVOKED"):
-        try:
-            if resolved_user_id:
-                remove_employee_from_isecure(resolved_user_id)
-            else:
-                log.warning("%s callback — could not resolve a userId; event=%s", status, event)
-        except requests.exceptions.RequestException as e:
-            log.error("iSecure removal on %s failed: %s", status, e)
+        elif status in ("PASS_REVOKED", "PASS_USER_REVOKED"):
+            kind = "pass_revoked" if status == "PASS_REVOKED" else "pass_user_revoked"
+            log_event(kind, f"user={resolved_user_id}")
+            try:
+                if resolved_user_id:
+                    deactivate_employee_in_isecure(resolved_user_id)
+                else:
+                    log.warning("%s callback — could not resolve a userId; event=%s", status, evt)
+                    log_event("isecure_skipped_no_userid", f"status={status}")
+            except Exception as e:
+                log.error("iSecure deactivation on %s failed: %s", status, e)
+                log_event("isecure_queue_failed", f"user={resolved_user_id} detail={e}")
+
+        elif status in (
+            "PASS_CREATED", "PASS_ISSUE_INITIATED", "PASS_ISSUING", "PASS_CANCELLED",
+            "PASS_SUSPENDING", "PASS_SUSPENDED", "PASS_RESUMING", "PASS_USER_SUSPENDED",
+            "PASS_REVOKING", "PASS_REVOKE_FAILED", "PASS_USER_REVOKING", "PASS_UPDATED",
+        ):
+            log_event(f"pass_{status.lower().removeprefix('pass_')}", f"user={resolved_user_id}")
+
+        elif status in ("USER_CREATED", "USER_UPDATED", "USER_DELETE_INITIATED", "USER_DELETED"):
+            log_event(f"scim_{status.lower()}", f"user={resolved_user_id}")
+
+        elif status and status.startswith("CREDENTIAL"):
+            log_event(f"credential_{status.lower()}", f"user={resolved_user_id}")
+
+        elif status and status.startswith("ENDPOINT"):
+            log_event(f"endpoint_{status.lower()}", f"user={resolved_user_id}")
+
+        elif status and status.startswith("INVITATION"):
+            log_event(f"invitation_{status.lower()}", f"user={resolved_user_id}")
+
+        else:
+            log.warning("Origo callback: unrecognized status %r; event=%s", status, evt)
+            if status:
+                log_event("callback_unhandled_status", f"status={status} user={resolved_user_id}")
 
     return jsonify({"status": "ok"})
 
 
-# --------------------------------------------------------------------------
-# One-time setup: register your callback URL with Origo.
-# REAL two-step process confirmed from your Postman collection — Filter
-# first, then Callback referencing the filterId. The previous version of
-# this function skipped the Filter step and used the wrong body shape
-# (authenticationType/apiKey instead of filterId/httpHeader/secret).
-# Run once: python -c "from app import register_callback; register_callback()"
-# --------------------------------------------------------------------------
 RECOMMENDED_FILTER_SET = [
-    "PASS_ISSUING",
-    "PASS_ACTIVE",
-    "PASS_ISSUE_FAILED",
-    "PASS_REVOKED",
-    "PASS_USER_REVOKED",
+    "USER_CREATED", "USER_DELETE_INITIATED", "USER_DELETED", "USER_UPDATED",
+    "INVITATION_PENDING", "INVITATION_ACKNOWLEDGED", "INVITATION_CANCEL_INITIATED",
+    "INVITATION_CANCELLED", "INVITATION_EXPIRED",
+    "ENDPOINT_ACTIVE", "ENDPOINT_DELETE_INITIATED", "ENDPOINT_TERMINATED",
+    "CREDENTIAL_ISSUE_INITIATED", "CREDENTIAL_ISSUING", "CREDENTIAL_ISSUED",
+    "CREDENTIAL_REVOKING", "CREDENTIAL_REVOKED", "CREDENTIAL_UNBOUND",
+    "CREDENTIAL_RESERVED", "CREDENTIAL_CREATING", "CREDENTIAL_CREATION_FAILURE",
+    "CREDENTIALCONTAINER_PERSONALIZED",
+    "PASS_CREATED", "PASS_ISSUE_INITIATED", "PASS_ISSUING", "PASS_ISSUE_FAILED",
+    "PASS_CANCELLED", "PASS_ACTIVE", "PASS_SUSPENDING", "PASS_SUSPENDED",
+    "PASS_RESUMING", "PASS_USER_SUSPENDED", "PASS_REVOKING", "PASS_REVOKED",
+    "PASS_REVOKE_FAILED", "PASS_USER_REVOKING", "PASS_USER_REVOKED", "PASS_UPDATED",
 ]
 
 
 @app.route("/admin/events", methods=["GET"])
 @require_admin_key
 def admin_events():
-    """Read-only view of recent activity — in-memory only, no database, resets
-    on restart. Pass ?key=<ADMIN_API_KEY> in the URL if you're viewing this
-    directly in a browser rather than via a header-aware client."""
     with _event_log_lock:
         rows = list(_event_log)
     rows_html = "".join(
