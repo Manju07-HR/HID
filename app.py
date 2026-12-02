@@ -1056,8 +1056,8 @@ def require_admin_key(view):
     return wrapped
 
 
-from admin import admin_bp
-app.register_blueprint(admin_bp)
+# from admin import admin_bp
+# app.register_blueprint(admin_bp)
 
 
 def require_connector_key(view):
