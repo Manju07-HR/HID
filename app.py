@@ -1074,6 +1074,42 @@ _connector_last_seen = {"time": None, "ip": None}
 _connector_last_seen_lock = threading.Lock()
 
 
+CARDS_STORE_PATH = os.environ.get("CARDS_STORE_PATH", os.path.join(BASE_DIR, "isecure_cards.json"))
+_cards_lock = threading.Lock()
+
+
+def merge_cards(empcode: str, new_cards: list) -> list:
+    """Keep every card ever sent for this Empcode; add new ones, skip duplicates."""
+    with _cards_lock:
+        try:
+            with open(CARDS_STORE_PATH) as f:
+                store = json.load(f)
+        except (OSError, ValueError):
+            store = {}
+        known = store.get(empcode, [])
+        have = {str(c["CardNo"]) for c in known}
+        for c in new_cards:
+            if str(c["CardNo"]) not in have:
+                known.append(c)
+                have.add(str(c["CardNo"]))
+        store[empcode] = known
+        with open(CARDS_STORE_PATH, "w") as f:
+            json.dump(store, f, indent=2)
+        return list(known)
+
+
+def clear_cards(empcode: str) -> None:
+    with _cards_lock:
+        try:
+            with open(CARDS_STORE_PATH) as f:
+                store = json.load(f)
+        except (OSError, ValueError):
+            return
+        if store.pop(empcode, None) is not None:
+            with open(CARDS_STORE_PATH, "w") as f:
+                json.dump(store, f, indent=2)
+
+
 @app.route("/connector/pending-syncs", methods=["GET"])
 @require_connector_key
 def connector_pending_syncs():
@@ -1081,7 +1117,13 @@ def connector_pending_syncs():
         _connector_last_seen["time"] = _now_iso()
         _connector_last_seen["ip"] = request.headers.get("X-Forwarded-For", request.remote_addr)
     log.info("Connector polled from %s", _connector_last_seen["ip"])
+
     jobs = get_pending_jobs()
+    for job in jobs:
+        p = job.get("payload")
+        # deactivate payloads are a bare list, so only merge dict payloads (add/update)
+        if job.get("action") in ("add_employee", "update_employee") and isinstance(p, dict):
+            job["payload"] = {**p, "CardNumbers": merge_cards(p["Empcode"], p.get("CardNumbers", []))}
     return jsonify({"jobs": jobs, "count": len(jobs)})
 
 
