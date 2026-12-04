@@ -57,6 +57,15 @@ Full flow implemented (see the architecture doc for the diagrammed version):
                                (payload has Status "Active", which
                                reactivates them; also refreshes CardNumbers)
 
+    Card handling (confirmed API behaviour):
+      Add / Update   -> carry ONE card (the one from the triggering event).
+      UpdateCards    -> REPLACES the employee's whole card list, so it is
+                        always sent the COMPLETE set (see collect_all_cards).
+      Because UpdateCards erases anything not in the list, the Connector
+      READS the employee's current cards from iSecure first, keeps the ones
+      HID doesn't manage (added directly in iSecure), and writes
+      (kept cards + HID's active cards). See connector.py.
+
     A pass going REVOKED / USER_REVOKED enqueues deactivate_employee ->
     AeroEmployee/DeactivateEmployee (Status Inactive; the record is NOT
     deleted). AeroEmployee/Remove was an UNCONFIRMED guess and does not
@@ -204,14 +213,15 @@ ISECURE_BASE_URL = os.environ.get("ISECURE_BASE_URL", "http://192.168.1.40/isecu
 ISECURE_ADD_EMPLOYEE_URL = f"{ISECURE_BASE_URL}/AeroEmployee/Add"
 ISECURE_GET_CARDS_URL = f"{ISECURE_BASE_URL}/Cards/GetAll"
 # Confirmed: Update accepts a PARTIAL body — only Empcode is always
-# required. Used to reactivate a deactivated Empcode by sending
-# Status "Active" alongside fresh CardNumbers.
+# required — and handles ONE card. Used to reactivate a deactivated Empcode
+# by sending Status "Active" with the triggering event's card; any further
+# cards are then set by a follow-up UpdateCards.
 ISECURE_UPDATE_EMPLOYEE_URL = os.environ.get(
     "ISECURE_UPDATE_EMPLOYEE_URL", f"{ISECURE_BASE_URL}/AeroEmployee/Update"
 )
-# Confirmed: UpdateCards takes only {"Empcode": ..., "CardNumbers": [...]}
-# and supports multiple cards in the list. Used when the employee is
-# already ACTIVE in iSecure and only their cards are changing.
+# Confirmed: UpdateCards takes only {"Empcode": ..., "CardNumbers": [...]},
+# supports multiple cards, and REPLACES the existing card list with what is
+# sent — so it must always receive the complete set.
 ISECURE_UPDATE_CARDS_URL = os.environ.get(
     "ISECURE_UPDATE_CARDS_URL", f"{ISECURE_BASE_URL}/AeroEmployee/UpdateCards"
 )
@@ -308,6 +318,40 @@ def set_isecure_active(hid_user_id: str, active: bool) -> None:
             json.dump(data, f, indent=2)
 
 
+def set_isecure_cards(hid_user_id: str, card_numbers: list) -> None:
+    """Remembers the card list iSecure now holds for this Empcode (the
+    payload of the last successful add/update/update_cards). UpdateCards
+    REPLACES the whole list, so this is the safety net used to avoid wiping
+    existing cards when HID can't be reached for a fresh lookup."""
+    with _profile_lock:
+        data = _load_profiles()
+        entry = data.get(hid_user_id, {})
+        entry["isecure_cards"] = card_numbers
+        data[hid_user_id] = entry
+        with open(PROFILE_STORE_PATH, "w") as f:
+            json.dump(data, f, indent=2)
+
+
+def add_managed_cards(hid_user_id: str, card_nos: list) -> list:
+    """Cards that came from the HID flow for this Empcode (ever). The
+    Connector uses this to tell HID-managed cards apart from cards someone
+    added directly in iSecure (physical cards etc.), which must be kept."""
+    with _profile_lock:
+        data = _load_profiles()
+        entry = data.get(hid_user_id, {})
+        merged = list(dict.fromkeys(list(entry.get("isecure_managed_cards") or []) + [str(c) for c in card_nos]))
+        entry["isecure_managed_cards"] = merged
+        data[hid_user_id] = entry
+        with open(PROFILE_STORE_PATH, "w") as f:
+            json.dump(data, f, indent=2)
+        return merged
+
+
+def get_isecure_cards(hid_user_id: str) -> list:
+    with _profile_lock:
+        return list(_load_profiles().get(hid_user_id, {}).get("isecure_cards") or [])
+
+
 _EVENT_LOG_MAXLEN = int(os.environ.get("EVENT_LOG_MAXLEN", "300"))
 _event_log = deque(maxlen=_EVENT_LOG_MAXLEN)
 _event_log_lock = threading.Lock()
@@ -353,11 +397,13 @@ def _save_jobs(jobs: dict) -> None:
         json.dump(jobs, f, indent=2)
 
 
-def enqueue_sync_job(action: str, payload) -> str:
+def enqueue_sync_job(action: str, payload, meta: dict = None) -> str:
     """Queues a job for the Connector instead of Flask calling iSecure
     itself. `action` is one of "add_employee" / "update_employee" /
     "update_cards" / "deactivate_employee"; `payload` is the exact JSON body
-    the Connector should POST to the matching iSecure endpoint. NOTE:
+    the Connector should POST to the matching iSecure endpoint. `meta` is
+    private instructions for the Connector (e.g. the full card set to apply)
+    and is never sent to iSecure. NOTE:
     payload is a dict for add/update/update_cards, but a plain LIST of
     Empcodes for deactivate — DeactivateEmployee's body is an array."""
     job_id = uuid.uuid4().hex
@@ -367,6 +413,7 @@ def enqueue_sync_job(action: str, payload) -> str:
             "jobId": job_id,
             "action": action,
             "payload": payload,
+            "meta": meta or {},
             "status": "pending",
             "attempts": 0,
             "createdAt": _now_iso(),
@@ -490,6 +537,15 @@ def ack_sync_job(job_id: str, success: bool, result=None, error: str = None) -> 
         elif action == "deactivate_employee":
             set_isecure_active(empcode, False)
             log.info("Marked %s as deactivated in iSecure", empcode)
+
+        # add / update / update_cards all carry the FULL card list, and
+        # iSecure replaces its list with it — so remember exactly what it
+        # now holds.
+        if action in ("add_employee", "update_employee", "update_cards"):
+            final_cards = (result or {}).get("finalCards") if isinstance(result, dict) else None
+            sent_cards = final_cards or (job.get("payload") or {}).get("CardNumbers")
+            if sent_cards:
+                set_isecure_cards(empcode, sent_cards)
 
     # Per-action event name (isecure_add_ok / isecure_update_cards_failed /
     # etc.) so /admin/events shows EXACTLY what happened without opening
@@ -1266,6 +1322,51 @@ def build_isecure_card_numbers(credentials: list) -> list:
     return card_numbers
 
 
+def collect_all_cards(user_id: str, event_credentials: list) -> list:
+    """Returns EVERY card this user should have in iSecure, not just the one
+    from the pass that just went active.
+
+    Why: AeroEmployee/UpdateCards (and Update) REPLACE the employee's whole
+    card list. Sending only the new card erases the existing ones.
+
+    Sources, merged and de-duplicated by CardNo:
+      1. Cards on the credentials in the event that triggered this sync.
+      2. Cards on every ACTIVE pass HID reports for this user (source of
+         truth — revoked passes drop out automatically).
+      3. ONLY if the HID lookup fails: the card list iSecure last accepted
+         (isecure_cards), so a HID outage can't wipe existing cards.
+
+    Because every sync sends the full set, two PASS_ACTIVE events arriving
+    together (or out of order) both produce the same list — the result no
+    longer depends on which one is processed last."""
+    merged = {}
+
+    def add(cards):
+        for c in cards:
+            merged.setdefault(c["CardNo"], c)
+
+    add(build_isecure_card_numbers(event_credentials))
+
+    hid_ok = False
+    try:
+        for p in list_passes_for_user(user_id):
+            if str(p.get("status", "")).upper() != "ACTIVE":
+                continue
+            details = get_pass_details(p["id"])
+            live_creds = [c for c in (details.get("credentials") or [])
+                          if not str(c.get("status", "")).upper().startswith("REVOK")]
+            add(build_isecure_card_numbers(live_creds))
+        hid_ok = True
+    except Exception as e:
+        log.warning("Could not read active passes from HID for %s (%s) — "
+                    "falling back to the last card list iSecure accepted", user_id, e)
+
+    if not hid_ok:
+        add(get_isecure_cards(user_id))
+
+    return list(merged.values())
+
+
 def validate_isecure_payload_fields(mobile: str, gender: str, department: str, location: str) -> list:
     problems = []
     if not re.match(ISECURE_MOBILE_REGEX, mobile or ""):
@@ -1281,7 +1382,8 @@ def validate_isecure_payload_fields(mobile: str, gender: str, department: str, l
 
 def push_employee_to_isecure(hid_user_id: str, name: str, mobile: str, email: str,
                               department: str, location: str, gender: str,
-                              card_numbers: list, is_update: bool = False) -> dict:
+                              card_numbers: list, is_update: bool = False,
+                              all_cards: list = None) -> dict:
     """Builds the FULL employee payload and queues it for the Connector.
 
     is_update=False -> add_employee    (AeroEmployee/Add) — first time ever.
@@ -1316,7 +1418,12 @@ def push_employee_to_isecure(hid_user_id: str, name: str, mobile: str, email: st
         "AccessGroupIds": ISECURE_ACCESSGROUPIDS,
     }
     action = "update_employee" if is_update else "add_employee"
-    job_id = enqueue_sync_job(action, payload)
+    # `card_numbers` (one card) goes to iSecure in the payload. The full set
+    # the user should end up with travels in meta; after Add/Update the
+    # Connector applies it with a merged UpdateCards.
+    full_set = all_cards or card_numbers
+    managed = add_managed_cards(hid_user_id, [c["CardNo"] for c in full_set])
+    job_id = enqueue_sync_job(action, payload, meta={"allCards": full_set, "managedCards": managed})
     return {"queued": True, "jobId": job_id, "action": action}
 
 
@@ -1326,7 +1433,8 @@ def push_cards_to_isecure(hid_user_id: str, card_numbers: list) -> dict:
     list (multiple cards allowed), nothing else, so no HID user lookup or
     profile validation is needed here."""
     payload = {"Empcode": hid_user_id, "CardNumbers": card_numbers}
-    job_id = enqueue_sync_job("update_cards", payload)
+    managed = add_managed_cards(hid_user_id, [c["CardNo"] for c in card_numbers])
+    job_id = enqueue_sync_job("update_cards", payload, meta={"managedCards": managed})
     return {"queued": True, "jobId": job_id, "action": "update_cards"}
 
 
@@ -1345,10 +1453,14 @@ def deactivate_employee_in_isecure(hid_user_id: str) -> dict:
 
 
 def sync_employee_to_isecure(user_id: str, credentials: list, fallback_email: str = "") -> dict:
-    card_numbers = build_isecure_card_numbers(credentials)
-    if not card_numbers:
+    if not build_isecure_card_numbers(credentials):
         log.info("No cardNumber present yet for user %s — skipping iSecure sync for now", user_id)
         return {}
+
+    # Full card set (existing + new) — UpdateCards replaces the list, so
+    # sending just the new card would erase the others.
+    card_numbers = collect_all_cards(user_id, credentials)
+    log.info("Cards to sync for %s: %s", user_id, [c["CardNo"] for c in card_numbers])
 
     state = get_isecure_state(user_id)
     log.info("iSecure state for %s = %s", user_id, state)
@@ -1372,11 +1484,18 @@ def sync_employee_to_isecure(user_id: str, credentials: list, fallback_email: st
     location = (ext.get("workplaceLocation") or {}).get("value", "")
     gender = get_local_gender(user_id)
 
+    # Add / Update handle ONE card, so the employee record itself is created
+    # or reactivated with just the card from the triggering event. The full
+    # set rides along in the job's meta and the Connector applies it with a
+    # merged UpdateCards right after (reading iSecure first so cards added
+    # directly in iSecure are not erased).
+    lifecycle_cards = build_isecure_card_numbers(credentials)[:1]
     return push_employee_to_isecure(
         hid_user_id=user_id, name=full_name, mobile=mobile, email=email,
         department=department, location=location, gender=gender,
-        card_numbers=card_numbers,
+        card_numbers=lifecycle_cards,
         is_update=(state == "deactivated"),
+        all_cards=card_numbers,
     )
 
 
