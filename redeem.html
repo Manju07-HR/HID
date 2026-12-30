@@ -205,6 +205,8 @@
     }
 
     #qrCanvas {
+      width: min(460px, 100%) !important;   /* shown smaller than it is drawn */
+      height: auto !important;
       display: block;
       margin: 12px auto;
       border-radius: 8px;
@@ -288,7 +290,7 @@
   </script>
 
   <script
-    src="https://cdn.jsdelivr.net/npm/qrcode@1.5.3/build/qrcode.min.js">
+    src="/static/qrcode.min.js">
   </script>
 </head>
 
@@ -516,7 +518,7 @@
 
           throw new Error(
             "QR library failed to load " +
-            "(check network/CDN access to jsdelivr.net)"
+            "(missing /static/qrcode.min.js on the server)"
           );
         }
 
@@ -529,7 +531,7 @@
           canvas,
           url,
           {
-            width: 500,
+            width: 900,          // drawn large so long Google links stay scannable
             margin: 2,
             errorCorrectionLevel: "L"
           },
