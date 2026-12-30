@@ -14,8 +14,10 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Add your pass to your wallet</title>
   <style>
+    * { box-sizing: border-box; }
     body {
       display: flex;
       flex-direction: column;
@@ -25,10 +27,64 @@
       margin: 0;
       font-family: -apple-system, Segoe UI, Roboto, sans-serif;
       text-align: center;
+      background: radial-gradient(circle at 20% 20%, #000, #000);
     }
-    #qrContainer, #wallet-buttons { margin-top: 20px; }
-    #qrCanvas { display: block; margin: 0 auto; }
-    button { font-size: 16px; padding: 10px 20px; margin: 6px; cursor: pointer; }
+    .brand {
+      position: fixed; top: 24px; left: 28px;
+    }
+    .brand img { height: 26px; display: block; }
+
+    .card {
+      background: #fff;
+      border-radius: 16px;
+      padding: 36px 40px 30px;
+      max-width: 380px;
+      width: 90%;
+      box-shadow: 0 20px 50px rgba(20,20,50,0.15);
+    }
+    .card h1 {
+      font-size: 24px;
+      color: #1a1a2e;
+      margin: 0 0 6px;
+      text-align: left;
+    }
+    .card .tagline {
+      color: #888;
+      font-size: 13px;
+      margin: 0 0 26px;
+      text-align: left;
+    }
+
+    /* The pass card itself — your actual HID/wave image as its background */
+    .mock-pass {
+      background: #000 url('/static/wave-bg.png') center center / cover no-repeat;
+      border-radius: 12px;
+      height: 180px;
+      margin-bottom: 20px;
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      align-items: flex-start;
+      padding: 14px;
+    }
+    #status { color: #666; font-size: 14px; margin: 0 0 16px; }
+
+    #wallet-buttons { display: flex; flex-direction: column; gap: 10px; }
+    .wallet-btn {
+      display: flex; align-items: center; justify-content: center; gap: 8px;
+      background: #111; color: #fff; border: none; border-radius: 10px;
+      font-size: 15px; font-weight: 500; padding: 12px 18px; cursor: pointer;
+      width: 100%; margin-bottom: 10px; transition: transform 0.1s ease;
+    }
+    .wallet-btn:hover { transform: translateY(-1px); }
+    .wallet-btn img { height: 20px; width: 20px; object-fit: contain; }
+
+    #qrContainer { margin-top: 8px; }
+    #qrCanvas { display: block; margin: 12px auto; border-radius: 8px; }
+    #qrContainer p.hint { font-size: 13px; color: #666; margin: 0; }
+    #qrContainer .linkwrap { font-size: 11px; word-break: break-all; color: #999; margin-top: 8px; }
+
+    .footer { margin-top: 18px; font-size: 11px; color: #aaa; }
   </style>
   <script src="/static/apple.js"></script>
   <script src="/static/custom.min.js"></script>
@@ -36,20 +92,36 @@
   <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.3/build/qrcode.min.js"></script>
 </head>
 <body>
-  <h2>Add your pass to your wallet</h2>
-  <p id="status">Loading...</p>
+  <div class="brand"><img src="/static/datalogics-logo.png" alt="Datalogics"></div>
 
-  <div id="wallet-buttons" style="display:none;">
-    <button id="googleBtn" style="display:none;">Add to Google Wallet</button>
-    <button id="addPasses" style="display:none;">Add to Apple Wallet</button>
-  </div>
+  <div class="card">
+    <h1>Your Access. Your Safety.</h1>
+    <p class="tagline">Add your mobile access card to your wallet.</p>
 
-  <div id="qrContainer" style="display:none;">
-    <p>Scan this QR code with your phone:</p>
-    <canvas id="qrCanvas"></canvas>
-    <p style="font-size:12px; word-break:break-all;">
-      Or open directly: <a id="qrLink" href="#" target="_blank"></a>
-    </p>
+    <div class="mock-pass"></div>
+
+    <p id="status">Loading...</p>
+
+    <div id="wallet-buttons" style="display:none;">
+      <button id="addPasses" class="wallet-btn apple" style="display:none;">
+        <img src="/static/apple-wallet-icon.png" alt="">
+        Add to Apple Wallet
+      </button>
+      <button id="googleBtn" class="wallet-btn google" style="display:none;">
+        <img src="/static/google-wallet-icon.png" alt="">
+        Add to Google Wallet
+      </button>
+    </div>
+
+    <div id="qrContainer" style="display:none;">
+      <p class="hint">Scan this QR code with your phone:</p>
+      <canvas id="qrCanvas"></canvas>
+      <p class="linkwrap">
+        Or open directly: <a id="qrLink" href="#" target="_blank" style="color:#888;"></a>
+      </p>
+    </div>
+
+    <div class="footer">Powered by Datalogics · HID Origo</div>
   </div>
 
   <script>
