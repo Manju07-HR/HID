@@ -27,13 +27,13 @@
       text-align: center;
     }
     #qrContainer, #wallet-buttons { margin-top: 20px; }
-    #qrCanvas { display: block; margin: 0 auto; }
+    #qrCanvas { display: block; margin: 0 auto; width: min(460px, 100%) !important; height: auto !important; }
     button { font-size: 16px; padding: 10px 20px; margin: 6px; cursor: pointer; }
   </style>
   <script src="/static/apple.js"></script>
   <script src="/static/custom.min.js"></script>
   <script src="https://accounts.google.com/gsi/client" async defer></script>
-  <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.3/build/qrcode.min.js"></script>
+  <script src="/static/qrcode.min.js"></script>
 </head>
 <body>
   <h2>Add your pass to your wallet</h2>
@@ -108,10 +108,10 @@
 
       try {
         if (typeof QRCode === "undefined") {
-          throw new Error("QR library failed to load (check network/CDN access to jsdelivr.net)");
+          throw new Error("QR library failed to load (missing /static/qrcode.min.js on the server)");
         }
         const canvas = document.getElementById("qrCanvas");
-        QRCode.toCanvas(canvas, url, { width: 500, margin: 2, errorCorrectionLevel: "L" }, (err) => {
+        QRCode.toCanvas(canvas, url, { width: 900, margin: 2, errorCorrectionLevel: "L" }, (err) => {
           if (err) {
             console.error(err);
             document.getElementById("status").innerText =
