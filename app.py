@@ -57,6 +57,7 @@ Full flow implemented (see the architecture doc for the diagrammed version):
 
 import base64
 import hashlib
+import html
 import json
 import logging
 import os
@@ -223,6 +224,20 @@ ISECURE_LOCATIONS = [l.strip() for l in os.environ.get(
 ).split(",") if l.strip()]
 
 ISECURE_MOBILE_REGEX = os.environ.get("ISECURE_MOBILE_REGEX", r"^[6-9]\d{9}$")
+
+# --------------------------------------------------------------------------
+# Google Workspace profile prefill (People API, using the user's own login).
+# Turn on with GWS_PREFILL=true in .env — BUT first add the 3 extra scopes
+# below to your OAuth consent screen in Google Cloud Console (Data access /
+# Scopes), otherwise Google will refuse the login for everyone.
+# --------------------------------------------------------------------------
+GWS_PREFILL = os.environ.get("GWS_PREFILL", "false").lower() == "true"
+GWS_LOGIN_SCOPES = " ".join([
+    "openid", "email", "profile",
+    "https://www.googleapis.com/auth/user.phonenumbers.read",
+    "https://www.googleapis.com/auth/user.organization.read",
+    "https://www.googleapis.com/auth/user.gender.read",
+])
 
 
 import threading
@@ -551,7 +566,7 @@ def login():
         "client_id": GOOGLE_CLIENT_ID,
         "redirect_uri": GOOGLE_LOGIN_REDIRECT_URL,
         "response_type": "code",
-        "scope": "openid email profile",
+        "scope": GWS_LOGIN_SCOPES if GWS_PREFILL else "openid email profile",
         "hd": WORKSPACE_DOMAIN,
         "state": state,
         "prompt": "select_account",
@@ -630,6 +645,10 @@ def login_callback():
     session["given_name"] = claims.get("given_name", "")
     session["family_name"] = claims.get("family_name", "")
     session["hd"] = claims.get("hd")
+
+    session.pop("gws_profile", None)
+    if GWS_PREFILL:
+        session["gws_profile"] = fetch_gws_profile(token_resp.json().get("access_token"))
 
     next_path = session.pop("login_next", "/request-pass")
     log.info("Login OK for %s, redirecting to %s", session["email"], next_path)
@@ -768,13 +787,88 @@ def profile_is_complete(hid_user_id: str) -> bool:
     return hid_profile_fields_present(hid_user) and bool(get_local_gender(hid_user_id))
 
 
-def _profile_form_html(errors=None, values=None):
+# ============================================================================
+# Google Workspace profile -> /complete-profile prefill
+# Reads the signed-in user's OWN profile with the access token from login.
+# Only values that are present AND valid for our lists are used; anything
+# missing/unusable stays empty and editable. Any error -> {} (form stays
+# fully editable), login is never blocked by this.
+# ============================================================================
+def _normalize_mobile(raw: str) -> str:
+    digits = re.sub(r"\D", "", raw or "")
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    elif len(digits) == 11 and digits.startswith("0"):
+        digits = digits[1:]
+    return digits if re.match(ISECURE_MOBILE_REGEX, digits) else ""
+
+
+def _match_choice(value: str, choices: list) -> str:
+    """Case-insensitive match against our allowed list; returns the list's own spelling."""
+    v = (value or "").strip().casefold()
+    for c in choices:
+        if c.casefold() == v:
+            return c
+    return ""
+
+
+def fetch_gws_profile(access_token) -> dict:
+    if not access_token:
+        return {}
+    try:
+        resp = requests.get(
+            "https://people.googleapis.com/v1/people/me",
+            params={"personFields": "phoneNumbers,organizations,genders"},
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=10,
+        )
+        if not resp.ok:
+            log.warning("Google People API failed: %s %s", resp.status_code, resp.text[:300])
+            return {}
+        person = resp.json()
+    except Exception as e:  # noqa: BLE001 - prefill must never break login
+        log.warning("Google People API error: %s", e)
+        return {}
+
+    found = {}
+
+    phones = sorted(person.get("phoneNumbers") or [],
+                    key=lambda p: 0 if "mobile" in str(p.get("type", "")).lower() else 1)
+    for p in phones:
+        mobile = _normalize_mobile(p.get("canonicalForm") or p.get("value"))
+        if mobile:
+            found["mobile"] = mobile
+            break
+
+    for org in person.get("organizations") or []:
+        if "department" not in found:
+            dept = _match_choice(org.get("department"), ISECURE_DEPARTMENTS)
+            if dept:
+                found["department"] = dept
+        if "location" not in found:
+            loc = _match_choice(org.get("location"), ISECURE_LOCATIONS)
+            if loc:
+                found["location"] = loc
+
+    for g in person.get("genders") or []:
+        value = str(g.get("value", "")).lower()
+        if value in ("male", "female"):
+            found["gender"] = "M" if value == "male" else "F"
+            break
+
+    log.info("Google Workspace prefill fields found: %s", sorted(found) or "none")
+    return found
+
+
+def _profile_form_html(errors=None, values=None, locked=None):
     errors = errors or {}
     values = values or {}
+    locked = locked or set()
+    esc = html.escape
 
     def opt(items, selected):
         return "".join(
-            f'<option value="{i}"{" selected" if i == selected else ""}>{i}</option>' for i in items
+            f'<option value="{esc(i)}"{" selected" if i == selected else ""}>{esc(i)}</option>' for i in items
         )
 
     def err(field):
@@ -786,8 +880,20 @@ def _profile_form_html(errors=None, values=None):
     def err_border(field):
         return "border-color:#c0392b;" if field in errors else ""
 
+    def note(field):
+        return '<p class="locked-note">From your Google Workspace profile</p>' if field in locked else ""
+
+    def hidden(field):
+        # disabled controls are not submitted, so locked ones are also sent as hidden inputs
+        # (the server ignores these anyway and re-reads the Google value from the session)
+        return f'<input type="hidden" name="{field}" value="{esc(values.get(field, ""))}">' if field in locked else ""
+
     gender_checked_m = "checked" if values.get("gender") == "M" else ""
     gender_checked_f = "checked" if values.get("gender") == "F" else ""
+    gender_dis = " disabled" if "gender" in locked else ""
+    mobile_ro = " readonly" if "mobile" in locked else ""
+    dept_dis = " disabled" if "department" in locked else ""
+    loc_dis = " disabled" if "location" in locked else ""
 
     return f"""
     <html><head><title>{BRAND_NAME} — Complete your profile</title>
@@ -818,6 +924,8 @@ def _profile_form_html(errors=None, values=None):
         background-repeat: no-repeat; background-position: right 14px center; padding-right: 36px;
       }}
       input:focus, select:focus {{ outline: none; border-color: #1a1a2e; background: #fff; }}
+      input[readonly], select:disabled {{ background-color: #eeeef0; color: #6b6b75; cursor: not-allowed; }}
+      .locked-note {{ font-size: 12px; color: #8a8a94; margin: 6px 0 0; }}
       .gender-row {{ display: flex; gap: 20px; padding: 4px 0; }}
       .gender-row label {{ display: flex; align-items: center; gap: 8px; font-size: 15px; color: #1a1a2e; cursor: pointer; }}
       .gender-row input {{ width: 18px; height: 18px; accent-color: #1a1a2e; }}
@@ -835,35 +943,35 @@ def _profile_form_html(errors=None, values=None):
           <div class="field">
             <label class="field-label">Mobile Number</label>
             <input type="text" name="mobile" placeholder="90000 00000"
-                   value="{values.get('mobile','')}" style="{err_border('mobile')}">
-            {err('mobile')}
+                   value="{esc(values.get('mobile',''))}" style="{err_border('mobile')}"{mobile_ro}>
+            {note('mobile')}{err('mobile')}
           </div>
 
           <div class="field">
             <label class="field-label">Gender</label>
             <div class="gender-row">
-              <label><input type="radio" name="gender" value="M" {gender_checked_m}> Male</label>
-              <label><input type="radio" name="gender" value="F" {gender_checked_f}> Female</label>
+              <label><input type="radio" name="gender" value="M" {gender_checked_m}{gender_dis}> Male</label>
+              <label><input type="radio" name="gender" value="F" {gender_checked_f}{gender_dis}> Female</label>
             </div>
-            {err('gender')}
+            {hidden('gender')}{note('gender')}{err('gender')}
           </div>
 
           <div class="field">
             <label class="field-label">Department</label>
-            <select name="department" style="{err_border('department')}">
+            <select name="department" style="{err_border('department')}"{dept_dis}>
               <option value="">Select department</option>
               {opt(ISECURE_DEPARTMENTS, values.get('department',''))}
             </select>
-            {err('department')}
+            {hidden('department')}{note('department')}{err('department')}
           </div>
 
           <div class="field">
             <label class="field-label">Location</label>
-            <select name="location" style="{err_border('location')}">
+            <select name="location" style="{err_border('location')}"{loc_dis}>
               <option value="">Select location</option>
               {opt(ISECURE_LOCATIONS, values.get('location',''))}
             </select>
-            {err('location')}
+            {hidden('location')}{note('location')}{err('location')}
           </div>
 
           <button type="submit">Submit Details</button>
@@ -876,16 +984,19 @@ def _profile_form_html(errors=None, values=None):
 @app.route("/complete-profile", methods=["GET"])
 @login_required
 def complete_profile_form():
-    return _profile_form_html()
+    gws = session.get("gws_profile") or {}
+    return _profile_form_html(values=gws, locked=set(gws))
 
 
 @app.route("/complete-profile", methods=["POST"])
 @login_required
 def complete_profile_submit():
-    mobile = (request.form.get("mobile") or "").strip()
-    gender = (request.form.get("gender") or "").strip().upper()
-    department = (request.form.get("department") or "").strip()
-    location = (request.form.get("location") or "").strip()
+    gws = session.get("gws_profile") or {}
+    submitted = {k: (request.form.get(k) or "").strip() for k in ("mobile", "gender", "department", "location")}
+    submitted["gender"] = submitted["gender"].upper()
+    submitted.update(gws)  # locked fields: never trust the browser, always the Google value
+    mobile, gender = submitted["mobile"], submitted["gender"]
+    department, location = submitted["department"], submitted["location"]
 
     errors = {}
     if not re.match(ISECURE_MOBILE_REGEX, mobile):
@@ -898,7 +1009,7 @@ def complete_profile_submit():
         errors["location"] = "Select a location."
 
     if errors:
-        return _profile_form_html(errors=errors, values=request.form), 400
+        return _profile_form_html(errors=errors, values=submitted, locked=set(gws)), 400
 
     hid_user_id = find_or_create_hid_user(session["email"], session.get("given_name", ""), session.get("family_name", ""))
     update_hid_user_profile(hid_user_id, mobile=mobile, department=department, location=location)
